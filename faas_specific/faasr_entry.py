@@ -8,6 +8,7 @@ from datetime import datetime
 
 import boto3
 from FaaSr_py import Executor, FaaSrPayload, S3LogSender, Scheduler, global_config
+from FaaSr_py.helpers.pulumi_provider import generate_temporary_access_token, PulumiProvider
 
 logger = logging.getLogger("FaaSr_py")
 local_run = False
@@ -194,6 +195,53 @@ def get_secrets_from_env(faasr_payload):
     return secrets_dict
 
 
+def get_secrets_from_pulumi(faasr_payload):
+    """
+    Fetch all workflow secrets from Pulumi ESC using temporary token.
+    """
+
+    pulumi_config = faasr_payload.get("PulumiSecretStore")
+    if not pulumi_config:
+        return {}
+
+    temp_token = pulumi_config.get("PulumiTempToken")
+    if not temp_token:
+        raise ValueError("PulumiTempToken missing from PulumiSecretStore config")
+
+    org_name = pulumi_config["OrgName"]
+
+    # Set token as environment variable for Pulumi SDK
+    os.environ["PULUMI_ACCESS_TOKEN"] = temp_token
+
+    # Collect all secret keys needed
+    secret_keys = []
+
+    # Compute server secrets
+    for name, fields in faasr_payload["ComputeServers"].items():
+        server_type = fields["FaaSType"]
+        if server_type == "GitHubActions":
+            secret_keys.append(f"{name}_PAT")
+        elif server_type == "Lambda":
+            secret_keys.extend([f"{name}_AccessKey", f"{name}_SecretKey"])
+        elif server_type == "GoogleCloud":
+            secret_keys.append(f"{name}_SecretKey")
+        elif server_type == "SLURM":
+            secret_keys.append(f"{name}_Token")
+        elif server_type == "OpenWhisk":
+            secret_keys.append(f"{name}_APIkey")
+
+    # Data store secrets
+    for name in faasr_payload["DataStores"].keys():
+        secret_keys.extend([f"{name}_AccessKey", f"{name}_SecretKey"])
+
+    # Fetch from Pulumi
+    with PulumiProvider(org_name) as provider:
+        secrets_dict = provider.get_secrets(secret_keys)
+
+    logger.info(f"Retrieved {len(secrets_dict)} secrets from Pulumi ESC")
+    return secrets_dict
+
+
 def handle_gcp():
     """Handles GCP payload specifics"""
     payload_url = os.getenv("PAYLOAD_URL")
@@ -278,24 +326,47 @@ def get_payload_from_env(lambda_event=None):
         case _:
             raise ValueError(f"Unsupported platform: {platform}")
 
+    # Generate Pulumi temporary token once per workflow if configured
+    if "PulumiSecretStore" in faasr_payload:
+        pulumi_config = faasr_payload["PulumiSecretStore"]
+        if "PulumiTempToken" not in pulumi_config:
+
+            main_token = get_secret("PULUMI_ACCESS_TOKEN", faasr_payload)
+            if not main_token:
+                raise ValueError(
+                    "PULUMI_ACCESS_TOKEN not found in environment but PulumiSecretStore configured"
+                )
+
+            temp_token = generate_temporary_access_token(main_token, expires_in=1200)
+            pulumi_config["PulumiTempToken"] = temp_token
+            faasr_payload["PulumiSecretStore"] = pulumi_config
+            logger.info("Generated Pulumi temporary access token")
+
     curr_func = faasr_payload["FunctionInvoke"]
     curr_server = faasr_payload["ActionList"][curr_func]["FaaSServer"]
-
 
     # determine if secrets should be fetched
     # from secret store or overwritten payload
     if faasr_payload["ComputeServers"][curr_server].get("UseSecretStore") or local_run:
         logger.info("Fetching secrets from secret store")
 
-        secrets_dict = get_secrets_from_env(faasr_payload)
+        # For OpenWhisk with Pulumi configured, fetch from Pulumi ESC
+        if (
+            platform == "openwhisk"
+            and "PulumiSecretStore" in faasr_payload
+            and "PulumiTempToken" in faasr_payload["PulumiSecretStore"]
+        ):
+            secrets_dict = get_secrets_from_pulumi(faasr_payload)
+        else:
+            # Use platform-native secret stores
+            secrets_dict = get_secrets_from_env(faasr_payload)
+
         if platform == "gcp":
             store_pat_in_env(faasr_payload)
 
-       # token_present = store_pat_in_env(secrets_dict)
         faasr_payload.replace_secrets(secrets_dict)
     else:
         # store token in env for use in fetching file from gh
-        #token_present = store_pat_in_env(faasr_payload.overwritten["ComputeServers"])
         logger.debug("UseSecretStore off - using overwritten")
 
     #if not token_present:
